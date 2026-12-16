@@ -2,8 +2,11 @@
 # Kept separate from sunnypilot's CCNC handling, which targets torque steering cars.
 import numpy as np
 
+from opendbc.can import CANPacker
+from opendbc.car import structs
 from opendbc.car.common.conversions import Conversions as CV
 from opendbc.car.common.filter_simple import FirstOrderFilter
+from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import HyundaiFlags
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
@@ -109,7 +112,7 @@ class LaneChangeDisplay:
       self.frames_since_crossed += 1
       past = -near if near is not None and near <= 0 else far
       if past is not None:
-        self.position = max(self.position, past)
+        self.position = max(self.position if self.position is not None else 0., past)
 
     return self._fields(direction)
 
@@ -159,19 +162,14 @@ def create_pleos_connect_cluster(packer, CAN, openpilotLongitudinalControl, enab
   msg_161 = msg_161.copy()
   msg_162 = msg_162.copy()
 
-  for f in {"FAULT_LSS", "FAULT_HDA", "FAULT_DAS", "FAULT_LFA", "FAULT_DAW", "FAULT_ESS"}:
-    msg_162[f] = 0
-  # the camera's own LFA never steers on the PV5, so its hands-on warnings (1, 2) and LFA deactivated (3) are spurious.
-  # its hands-on warning also sets 0x162 ZEROS_9 = 80
-  if msg_161["ALERTS_2"] in (1, 2, 3, 5):
+  # The PV5 camera can issue a duplicate first-stage reminder while its own
+  # LFA is disconnected. Preserve faults, higher priority alerts and chimes.
+  if (lfa_icon and msg_161["LFA_ICON"] == 2 and msg_161["ALERTS_2"] == 1 and msg_162.get("ZEROS_9") == 80 and
+      not any(msg_161.get(key) for key in ("ALERTS_1", "ALERTS_3", "ALERTS_4", "ALERTS_5", "DAW_ICON")) and
+      not any(value for key, value in msg_162.items() if key.startswith("FAULT_")) and
+      not (out.steerFaultTemporary or out.steerFaultPermanent)):
     msg_161.update({"ALERTS_2": 0, "SOUNDS_2": 0})
-  msg_162["ZEROS_9"] = 0
-  if msg_161["ALERTS_3"] == 17:
-    msg_161["ALERTS_3"] = 0
-  if msg_161["ALERTS_5"] in (2, 5):
-    msg_161["ALERTS_5"] = 0
-  if msg_161["SOUNDS_4"] == 2 and msg_161["LFA_ICON"] in (3, 0,):
-    msg_161["SOUNDS_4"] = 0
+    msg_162["ZEROS_9"] = 0
 
   anyBlinker = leftBlinker or rightBlinker
   lane_changing = bool(lfa_icon) and lane_change is not None
@@ -182,7 +180,6 @@ def create_pleos_connect_cluster(packer, CAN, openpilotLongitudinalControl, enab
   lead_distance = msg_1b5["Longitudinal_Distance"]
 
   msg_161.update({
-    "DAW_ICON": 0,
     "LKA_ICON": (msg_161["LKA_ICON"] if msg_161["LKA_ICON"] in LKA_ICON_ON else LKA_ICON_STANDBY) if ldw_enabled else LKA_ICON_OFF,
     "LFA_ICON": 2 if lfa_icon else 0,
     "CENTERLINE": 1 if lfa_icon else 0,
@@ -194,12 +191,14 @@ def create_pleos_connect_cluster(packer, CAN, openpilotLongitudinalControl, enab
     "LCA_LEFT_ICON": (0 if not lfa_icon or out.vEgo < LANE_CHANGE_SPEED_MIN else 1 if out.leftBlindspot else 2 if anyBlinker else 4),
     "LCA_RIGHT_ICON": (0 if not lfa_icon or out.vEgo < LANE_CHANGE_SPEED_MIN else 1 if out.rightBlindspot else 2 if anyBlinker else 4),
     # chevrons only while the lane change can go ahead, like stock with a vehicle in the blind spot
-    "LCA_LEFT_ARROW": 2 if leftBlinker and not out.leftBlindspot else 0,
-    "LCA_RIGHT_ARROW": 2 if rightBlinker and not out.rightBlindspot else 0,
+    "LCA_LEFT_ARROW": 2 if lfa_icon and leftBlinker and not out.leftBlindspot else 0,
+    "LCA_RIGHT_ARROW": 2 if lfa_icon and rightBlinker and not out.rightBlindspot else 0,
     "LANE_HIGHLIGHT_DISTANCE": lead_distance if lead_distance > 0 else LANE_HIGHLIGHT_DISTANCE_MAX,
   })
 
-  if lane_changing:
+  if not lfa_icon:
+    msg_161.update({"LANE_LEFT": 0, "LANE_RIGHT": 0, "LANE_HIGHLIGHT": 0})
+  elif lane_changing:
     msg_161.update(lane_change)
 
   if ldw_enabled and (hud.leftLaneDepart or hud.rightLaneDepart):
@@ -238,16 +237,31 @@ def create_pleos_connect_cluster(packer, CAN, openpilotLongitudinalControl, enab
   return [packer.make_can_msg(msg, CAN.ECAN, data) for msg, data in [("CCNC_0x161", msg_161), ("CCNC_0x162", msg_162)]]
 
 
+def valid_mdps_angle(angle: float) -> bool:
+  return angle < 3276.6  # 0x7FFE uninitialized, 0x7FFF error
+
+
+def mdps_angle_available(mdps) -> bool:
+  return (mdps["MDPS_ADASAciActvSta_Lv2"] in (1, 2) and not mdps["MDPS_ADAS_AciFltSig_Lv2"] and
+          not mdps["MDPS_LkaFailSta"] and valid_mdps_angle(mdps["MDPS_EstStrAnglVal"]))
+
+
 def create_pleos_connect_mdps(packer, CAN, mdps, cam_lfa_alt):
   # The camera expects the MDPS to acknowledge its own angle control request, and latches
   # FAULT_LFA/FAULT_LSS/FAULT_DAS after ~0.5s without it. Its LFA_ALT never reaches the MDPS,
   # so mirror the request back the same way the MDPS does on a stock car (~30ms later).
   values = mdps.copy()
-  values["MDPS_ADASAciActvSta_Lv2"] = cam_lfa_alt["ADAS_ActvACILvl2Sta"]
+  requested = cam_lfa_alt.get("ADAS_ActvACILvl2Sta")
+  if requested in (1, 2) and mdps_angle_available(mdps):
+    values["MDPS_ADASAciActvSta_Lv2"] = requested
   return packer.make_can_msg("MDPS", CAN.CAM, values)
 
 
 class PleosConnectCarController:
+  CP: structs.CarParams
+  CAN: CanBus
+  packer: CANPacker
+
   def __init__(self, CP, CP_SP):
     self.pleos_connect = bool(CP.flags & HyundaiFlags.PLEOS_CONNECT)
     self.ldw_enabled = bool(CP_SP.flags & HyundaiFlagsSP.LDW_ENABLED)
@@ -264,7 +278,7 @@ class PleosConnectCarController:
     self.last_counters[addr] = counter
     return last is not None and counter != last
 
-  def update(self, CS, CC):
+  def update_pleos(self, CS, CC, steering_requested: bool):
     can_sends = []
     if not self.pleos_connect:
       return can_sends
@@ -279,7 +293,7 @@ class PleosConnectCarController:
         self.curvature_step = curvature_step(curvature, self.curvature_step)
       # controlsd only sets the blinkers during an openpilot lane change, not while a vehicle blocks the target lane
       direction = None
-      if self.lfa_icon and CC.leftBlinker != CC.rightBlinker:
+      if steering_requested and CC.leftBlinker != CC.rightBlinker:
         left = CC.leftBlinker
         if not (CS.out.leftBlindspot if left else CS.out.rightBlindspot):
           direction = "left" if left else "right"
@@ -288,7 +302,7 @@ class PleosConnectCarController:
     if new_161 or new_162:
       msg_161, msg_162 = create_pleos_connect_cluster(self.packer, self.CAN, self.CP.openpilotLongitudinalControl, CC.enabled,
                                                       CC.hudControl, CC.leftBlinker, CC.rightBlinker, CS.msg_161, CS.msg_162,
-                                                      CS.msg_1b5, CS.is_metric, CS.out, CS.main_cruise_enabled, self.lfa_icon,
+                                                      CS.msg_1b5, CS.is_metric, CS.out, CS.main_cruise_enabled, steering_requested,
                                                       self.ldw_enabled, self.curvature_step, self.lane_change)
       can_sends += [msg for msg, new in ((msg_161, new_161), (msg_162, new_162)) if new]
 

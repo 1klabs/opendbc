@@ -45,7 +45,7 @@ def compute_torque_reduction_gain(steering_torque, v_ego, lat_active, last_gain)
     bp4 = np.interp(v_ego, [2, 22], [400, 700])
     target = np.interp(abs(steering_torque), [bp1, bp2, bp3, bp4], [ceiling, shelf, shelf, floor])
   else:
-    target = 0.0
+    return 0.0
 
   gain = rate_limit(target, last_gain, -0.014, 0.004)
   return round(gain / 0.004) * 0.004
@@ -101,28 +101,34 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     self.cancel_counter = 0
 
   def update(self, CC, CC_SP, CS, now_nanos):
-    EsccCarController.update(self, CS)
-    LeadDataCarController.update(self, CC_SP)
-    MadsCarController.update(self, self.CP, CC, CC_SP, self.frame)
+    EsccCarController.update_escc(self, CS)
+    LeadDataCarController.update_lead_data(self, CC_SP)
+    MadsCarController.update_mads(self, self.CP, CC, CC_SP, self.frame)
     if self.frame % 5 == 0:
-      LongitudinalController.update(self, CC, CS)
+      LongitudinalController.update_longitudinal(self, CC, CS)
 
     actuators = CC.actuators
     hud_control = CC.hudControl
 
     if self.CP.flags & HyundaiFlags.CANFD_ANGLE_STEERING:
+      apply_steer_req = CC.latActive and not (CS.out.steerFaultTemporary or CS.out.steerFaultPermanent)
+      measured = CS.last_valid_mdps_angle if self.pleos_connect else CS.out.steeringAngleDeg
       desired_angle = float(np.clip(actuators.steeringAngleDeg,
                                     -self.params.ANGLE_LIMITS.STEER_ANGLE_MAX,
                                     self.params.ANGLE_LIMITS.STEER_ANGLE_MAX))
       self.angle_filter.update_alpha(float(np.interp(CS.out.vEgo, [5, 10, 20], [0.2, 0.1, 0.0])))
       desired_angle = self.angle_filter.update(desired_angle)
-      self.apply_angle_last = apply_steer_angle_limits_vm(desired_angle, self.apply_angle_last, CS.out.vEgoRaw,
-                                                          CS.out.steeringAngleDeg, CC.latActive, self.params, self.VM)
-      apply_torque = compute_torque_reduction_gain(CS.out.steeringTorque, CS.out.vEgoRaw,
-                                                    CC.latActive, self.apply_torque_last)
-      apply_steer_req = CC.latActive
+      apply_angle = apply_steer_angle_limits_vm(desired_angle, self.apply_angle_last, CS.out.vEgoRaw,
+                                                 measured, apply_steer_req, self.params, self.VM)
+      # The speed-dependent acceleration bound can move faster than the step
+      # limit, e.g. when enabling after a sharp manual turn. Never send a jump.
+      if apply_steer_req and abs(apply_angle - self.apply_angle_last) > self.params.ANGLE_LIMITS.MAX_ANGLE_RATE + 1e-6:
+        apply_steer_req = False
+        apply_angle = apply_steer_angle_limits_vm(0., self.apply_angle_last, CS.out.vEgoRaw, measured, False, self.params, self.VM)
+      self.apply_angle_last = apply_angle
+      apply_torque = compute_torque_reduction_gain(CS.out.steeringTorque, CS.out.vEgoRaw, apply_steer_req, self.apply_torque_last)
 
-      if not CC.latActive:
+      if not apply_steer_req:
         self.angle_filter.x = self.apply_angle_last
     else:
       new_torque = int(round(actuators.torque * self.params.STEER_MAX))
@@ -166,8 +172,8 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     if self.CP.flags & HyundaiFlags.CANFD:
       can_sends.extend(self.create_canfd_msgs(apply_steer_req, apply_torque, set_speed_in_units, accel,
                                               stopping, hud_control, CS, CC))
-      can_sends.extend(CcncCarController.update(self, CS, CC))
-      can_sends.extend(PleosConnectCarController.update(self, CS, CC))
+      can_sends.extend(CcncCarController.update_ccnc(self, CS, CC))
+      can_sends.extend(PleosConnectCarController.update_pleos(self, CS, CC, apply_steer_req))
     else:
       # Hold torque with induced temporary fault when cutting the actuation bit
       # FIXME: we don't use this with CAN FD?
@@ -177,7 +183,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
                                             stopping, hud_control, actuators, CS, CC))
 
     # Intelligent Cruise Button Management
-    can_sends.extend(IntelligentCruiseButtonManagementInterface.update(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
+    can_sends.extend(IntelligentCruiseButtonManagementInterface.update_icbm(self, CS, CC_SP, self.packer, self.frame, self.last_button_frame, self.CAN))
 
     new_actuators = actuators.as_builder()
     new_actuators.torque = apply_torque / self.params.STEER_MAX
@@ -264,7 +270,7 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
     if self.CP.openpilotLongitudinalControl:
       if lka_steering:
         can_sends.extend(hyundaicanfd.create_adrv_messages(self.packer, self.CAN, self.frame))
-      elif not pleos_connect:
+      elif not self.ccnc_lfa_steering and not pleos_connect:
         can_sends.extend(hyundaicanfd.create_fca_warning_light(self.packer, self.CAN, self.frame))
       if self.frame % 2 == 0:
         can_sends.append(hyundaicanfd.create_acc_control(self.packer, self.CAN, CC.enabled, self.accel_last, accel, stopping, CC.cruiseControl.override,
@@ -277,10 +283,10 @@ class CarController(CarControllerBase, CcncCarController, EsccCarController, Lea
         # cruise cancel
         if CC.cruiseControl.cancel:
           # Here we send ACC message to cancel, not buttons. Don't delay
-          if self.CP.flags & (HyundaiFlags.CANFD_ALT_BUTTONS | HyundaiFlags.PLEOS_CONNECT):
+          if pleos_connect or (self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS and not lka_steering):
             can_sends.append(hyundaicanfd.create_acc_cancel(self.packer, self.CP, self.CAN, CS.cruise_info))
             self.last_button_frame = self.frame
-          elif self.cancel_counter > CANCEL_BUTTON_DELAY_FRAMES:
+          elif not self.CP.flags & HyundaiFlags.CANFD_ALT_BUTTONS and self.cancel_counter > CANCEL_BUTTON_DELAY_FRAMES:
             for _ in range(20):
               can_sends.append(hyundaicanfd.create_buttons(self.packer, self.CP, self.CAN, CS.buttons_counter + 1, Buttons.CANCEL))
             self.last_button_frame = self.frame

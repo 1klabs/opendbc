@@ -12,6 +12,7 @@ from opendbc.car.interfaces import CarStateBase
 from opendbc.sunnypilot.car.hyundai.carstate_ext import CarStateExt
 from opendbc.sunnypilot.car.hyundai.escc import EsccCarStateBase
 from opendbc.sunnypilot.car.hyundai.mads import MadsCarState
+from opendbc.sunnypilot.car.hyundai.pleos_connect import mdps_angle_available, valid_mdps_angle
 from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP
 
 ButtonType = structs.CarState.ButtonEvent.Type
@@ -37,6 +38,7 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     self.cruise_buttons: deque = deque([Buttons.NONE] * PREV_BUTTON_SAMPLES, maxlen=PREV_BUTTON_SAMPLES)
     self.main_buttons: deque = deque([Buttons.NONE] * PREV_BUTTON_SAMPLES, maxlen=PREV_BUTTON_SAMPLES)
     self.lda_button = 0
+    self.last_valid_mdps_angle = 0.
 
     self.gear_msg_canfd = "ACCELERATOR" if CP.flags & HyundaiFlags.EV else \
                           "GEAR_ALT" if CP.flags & HyundaiFlags.CANFD_ALT_GEARS else \
@@ -44,6 +46,9 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
                           "GEAR_SHIFTER"
     if CP.flags & HyundaiFlags.CANFD:
       self.shifter_values = can_define.dv[self.gear_msg_canfd]["GEAR"]
+      if CP.flags & HyundaiFlags.PLEOS_CONNECT:
+        # Keep the PV5 sport mapping local to this platform.
+        self.shifter_values = {**self.shifter_values, 4: "S"}
     elif CP.flags & (HyundaiFlags.HYBRID | HyundaiFlags.EV):
       self.shifter_values = can_define.dv["ELECT_GEAR"]["Elect_Gear_Shifter"]
     elif self.CP.flags & HyundaiFlags.CLUSTER_GEARS:
@@ -206,7 +211,7 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     if self.CP.openpilotLongitudinalControl:
       ret.cruiseState.available = self.get_main_cruise(ret)
 
-    CarStateExt.update(self, ret, ret_sp, can_parsers, speed_conv)
+    CarStateExt.update_ext(self, ret, ret_sp, can_parsers, speed_conv)
 
     ret.blockPcmEnable = not self.recent_button_interaction()
 
@@ -266,8 +271,15 @@ class CarState(CarStateBase, EsccCarStateBase, MadsCarState, CarStateExt):
     ret.steerFaultTemporary = cp.vl["MDPS"]["MDPS_LkaFailSta"] != 0
 
     if self.CP.flags & HyundaiFlags.PLEOS_CONNECT:
+      # Use the same compensated angle as the LFA_ALT receiver and Panda. Keep
+      # the independent steering sensor for display when MDPS reports invalid.
+      mdps_angle = cp.vl["MDPS"]["MDPS_EstStrAnglVal"]
+      if valid_mdps_angle(mdps_angle):
+        self.last_valid_mdps_angle = mdps_angle
+        ret.steeringAngleDeg = mdps_angle
+
       # the MDPS can refuse angle requests without setting MDPS_LkaFailSta, openpilot would show steering while it is not
-      ret.steerFaultTemporary |= cp.vl["MDPS"]["MDPS_ADAS_AciFltSig_Lv2"] != 0
+      ret.steerFaultTemporary = not mdps_angle_available(cp.vl["MDPS"])
 
       # camera frames we replace, kept to pass through stock state
       self.msg_161, self.msg_162, self.msg_1b5 = map(copy.copy, (cp_cam.vl["CCNC_0x161"], cp_cam.vl["CCNC_0x162"], cp_cam.vl["FR_CMR_03_50ms"]))

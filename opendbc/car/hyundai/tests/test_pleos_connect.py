@@ -3,12 +3,15 @@ import unittest
 
 from opendbc.can import CANPacker, CANParser
 from opendbc.car import gen_empty_fingerprint, structs
+from opendbc.car.hyundai.carstate import CarState
 from opendbc.car.hyundai.interface import CarInterface
 from opendbc.car.hyundai.hyundaicanfd import CanBus
 from opendbc.car.hyundai.values import CAR, CarControllerParams, HyundaiFlags
 from opendbc.car.vehicle_model import VehicleModel, calc_slip_factor
 from opendbc.sunnypilot.car.hyundai.pleos_connect import CURVATURE_FADE_SPEED, CURVATURE_STEP_BP, LANE_CHANGE_NEAR, LANE_CHANGE_REVEAL_FRAMES, \
   LaneChangeDisplay, create_pleos_connect_cluster, create_pleos_connect_mdps, curvature_step, curvature_to_can, displayed_curvature, lane_curvature
+from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
+from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
 
 def lane_msg(left, right, quality=3, lead=0.):
@@ -33,11 +36,43 @@ def lane_change_drive(direction, relabel_at=13):
     left, right = (-near, far) if sign == 1 else (-far, near)
     msgs.append(lane_msg(left, right))
   return msgs
-from opendbc.sunnypilot.car.hyundai.values import HyundaiFlagsSP, HyundaiSafetyFlagsSP
-from opendbc.sunnypilot.car.interfaces import setup_interfaces
 
 
 class TestPleosConnectIntegration(unittest.TestCase):
+  def test_direct_steering_feedback(self):
+    # Use the compensated angle on PV5 only. A different SAS value exposes
+    # accidental mixing of feedback sources, including on inactive frames.
+    for car in (CAR.KIA_PV5, CAR.KIA_EV6):
+      fp = gen_empty_fingerprint()
+      cp = CarInterface.get_params(car, fp, [], False, False, False)
+      cp_sp = CarInterface.get_params_sp(cp, car, fp, [], False, False, False)
+      ci = CarInterface(cp, cp_sp)
+      ci.update([])
+      can = CanBus(cp)
+      packer = CANPacker("hyundai_canfd_generated")
+      last_valid = 0.
+      for tick, (angle, fault) in enumerate(((2.4, 0), (-175.1, 0), (606, 0), (2.4, 2), (3276.6, 0), (3276.7, 0), (-5.1, 0)), 1):
+        with self.subTest(car=car, angle=angle, fault=fault):
+          t = tick * 10_000_000
+          msgs = [packer.make_can_msg("STEERING_SENSORS", can.ECAN, {"STEERING_ANGLE": 3.5}),
+                  packer.make_can_msg("MDPS", can.ECAN, {"MDPS_EstStrAnglVal": angle, "MDPS_ADAS_AciFltSig_Lv2": fault,
+                                                        "MDPS_ADASAciActvSta_Lv2": 1})]
+          state, _ = ci.update([(t, msgs)])
+          expected = angle if car == CAR.KIA_PV5 and angle < 3276.6 else 3.5
+          self.assertAlmostEqual(state.steeringAngleDeg, expected, places=3)
+          self.assertEqual(state.steerFaultTemporary, car == CAR.KIA_PV5 and (fault != 0 or angle >= 3276.6))
+          if car == CAR.KIA_PV5:
+            if angle < 3276.6:
+              last_valid = angle
+            out, frames = ci.apply(structs.CarControl().as_reader(), structs.CarControlSP(), t)
+            self.assertAlmostEqual(out.steeringAngleDeg, max(-175, min(175, last_valid)), places=3)
+            parser = CANParser("hyundai_canfd_generated", [("LFA_ALT", 100)], can.ECAN)
+            assert 0xCB in parser.update((t, frames))
+            msg = parser.vl["LFA_ALT"]
+            self.assertEqual(msg["ADAS_ActvACILvl2Sta"], 1)
+            self.assertEqual(msg["ADAS_ACIAnglTqRedcGainVal"], 0)
+            self.assertAlmostEqual(msg["ADAS_StrAnglReqVal"], out.steeringAngleDeg, places=3)
+
   def test_canfd_torque_limits_unchanged(self):
     for car in CAR:
       if car.config.flags & HyundaiFlags.CANFD:
@@ -60,7 +95,7 @@ class TestPleosConnectIntegration(unittest.TestCase):
     self.assertAlmostEqual(calc_slip_factor(VehicleModel(cp)), -0.0008615808609487565, places=9)
 
   def test_one_cluster_source(self):
-    for car in (CAR.KIA_PV5, CAR.KIA_EV6, CAR.HYUNDAI_SONATA_HEV_2024):
+    for car in (CAR.KIA_PV5, CAR.KIA_EV6, CAR.HYUNDAI_SONATA_2024):
       fingerprint = gen_empty_fingerprint()
       cp = CarInterface.get_params(car, fingerprint, [], False, False, False)
       cp_sp = CarInterface.get_params_sp(cp, car, fingerprint, [], False, False, False)
@@ -96,7 +131,11 @@ class TestPleosConnectIntegration(unittest.TestCase):
     for direction, relabel_at in itertools.product(("left", "right"), (13, 10)):
       near, far = ("LEFT", "RIGHT") if direction == "left" else ("RIGHT", "LEFT")
       display = LaneChangeDisplay()
-      frames = [display.update(direction, msg) for msg in lane_change_drive(direction, relabel_at)]
+      frames = []
+      for msg in lane_change_drive(direction, relabel_at):
+        frame = display.update(direction, msg)
+        assert frame is not None
+        frames.append(frame)
       crossing = next(i for i, f in enumerate(frames) if f["LANE_HIGHLIGHT"])
       pre, post = frames[:crossing], frames[crossing:]
       with self.subTest(direction=direction, relabel_at=relabel_at):
@@ -123,11 +162,14 @@ class TestPleosConnectIntegration(unittest.TestCase):
           self.assertEqual(f[f"LANELINE_{near}_POSITION"], 30 - f[f"LANELINE_{far}_POSITION"])
       # stopping the lane change resets the display
       self.assertIsNone(display.update(None, lane_msg(-1.7, 1.7)))
-      self.assertEqual(display.update(direction, lane_msg(-1.7, 1.7))["LANE_HIGHLIGHT"], 0)
+      reset = display.update(direction, lane_msg(-1.7, 1.7))
+      assert reset is not None
+      self.assertEqual(reset["LANE_HIGHLIGHT"], 0)
 
   def test_lane_change_display_without_lanes(self):
     display = LaneChangeDisplay()
     fields = display.update("left", lane_msg(0., 0., quality=0))
+    assert fields is not None
     self.assertEqual((fields["LANELINE_LEFT_POSITION"], fields["LANELINE_RIGHT_POSITION"], fields["LANE_LEFT"]), (15, 15, 1))
 
   def test_not_ccnc(self):
@@ -149,15 +191,19 @@ class TestPleosConnectIntegration(unittest.TestCase):
     packer = CANPacker("hyundai_canfd_generated")
     parser = CANParser("hyundai_canfd_generated", [], can.CAM)
     parser.vl["MDPS"]
-    mdps = {"COUNTER": 7, "MDPS_ADASAciActvSta_Lv2": 2, "MDPS_StrTqSnsrVal": 25, "MDPS_EstStrAnglVal": 1.7, "MDPS_LkaToiUnblSta": 0}
-    for request in (0, 1, 2):
-      addr, dat, bus = create_pleos_connect_mdps(packer, can, mdps, {"ADAS_ActvACILvl2Sta": request})
+    mdps = {"MDPS_ADASAciActvSta_Lv2": 2, "MDPS_StrTqSnsrVal": 25, "MDPS_EstStrAnglVal": 1.7, "MDPS_LkaToiUnblSta": 0,
+            "MDPS_ADAS_AciFltSig_Lv2": 0, "MDPS_LkaFailSta": 0}
+    cases = [(0, {}, 2), (1, {}, 1), (2, {}, 2), (3, {}, 2), (1, {"MDPS_ADASAciActvSta_Lv2": 0}, 0),
+             (1, {"MDPS_ADAS_AciFltSig_Lv2": 2}, 2), (1, {"MDPS_LkaFailSta": 1}, 2), (1, {"MDPS_EstStrAnglVal": 3276.6}, 2)]
+    for count, (request, extra, expected) in enumerate(cases, 7):
+      source = {**mdps, **extra, "COUNTER": count}
+      addr, dat, bus = create_pleos_connect_mdps(packer, can, source, {"ADAS_ActvACILvl2Sta": request})
       self.assertEqual((addr, bus), (0xEA, can.CAM))
-      parser.update((request + 1, [(addr, dat, bus)]))
+      assert addr in parser.update((count, [(addr, dat, bus)]))
       out = parser.vl["MDPS"]
-      self.assertEqual(out["MDPS_ADASAciActvSta_Lv2"], request)
-      self.assertEqual((out["COUNTER"], out["MDPS_StrTqSnsrVal"], out["MDPS_LkaToiUnblSta"]), (7, 25, 0))
-      self.assertAlmostEqual(out["MDPS_EstStrAnglVal"], 1.7, places=3)
+      self.assertEqual(out["MDPS_ADASAciActvSta_Lv2"], expected)
+      for field in source.keys() - {"MDPS_ADASAciActvSta_Lv2"}:
+        self.assertAlmostEqual(out[field], source[field], places=3)
 
   def test_forwards_once_per_source_frame(self):
     fingerprint = gen_empty_fingerprint()
@@ -195,11 +241,24 @@ class TestPleosConnectIntegration(unittest.TestCase):
 
   def test_ldw_toggle(self):
     fingerprint = gen_empty_fingerprint()
-    cp = CarInterface.get_params(CAR.KIA_PV5, fingerprint, [], False, False, False)
-    for value, expected in ((True, True), (False, False), (None, False)):
-      cp_sp = CarInterface.get_params_sp(cp, CAR.KIA_PV5, fingerprint, [], False, False, False)
-      setup_interfaces(CarInterface, cp, cp_sp, [] if value is None else [{"IsLdwEnabled": value}])
-      self.assertEqual(bool(cp_sp.flags & HyundaiFlagsSP.LDW_ENABLED), expected)
+    for car in (CAR.KIA_PV5, CAR.KIA_EV6):
+      cp = CarInterface.get_params(car, fingerprint, [], False, False, False)
+      cp_sp = CarInterface.get_params_sp(cp, car, fingerprint, [], False, False, False)
+      for data, expected in (([], False), ([{"IsLdwEnabled": True}], True), ([{"IsLdwEnabled": None}], False),
+                             ([{"IsLdwEnabled": "1"}], True), ([{"IsLdwEnabled": False}], False)):
+        with self.subTest(car=car, data=data):
+          setup_interfaces(CarInterface, cp, cp_sp, data)
+          self.assertEqual(bool(cp_sp.flags & HyundaiFlagsSP.LDW_ENABLED), expected and car == CAR.KIA_PV5)
+
+  def test_sport_gear_mapping_is_local(self):
+    fp = gen_empty_fingerprint()
+    for car in (CAR.KIA_PV5, CAR.KIA_EV6):
+      cp = CarInterface.get_params(car, fp, [], False, False, False)
+      cp_sp = CarInterface.get_params_sp(cp, car, fp, [], False, False, False)
+      ci = CarInterface(cp, cp_sp)
+      assert isinstance(ci.CS, CarState)
+      self.assertEqual(ci.CS.shifter_values.get(4), "S" if car == CAR.KIA_PV5 else None)
+      self.assertEqual(ci.CS.shifter_values.get(5), "D")
 
   def test_camera_ldws_passthrough(self):
     # stock LDWS: LKA icon standby/active, departing lane line flashes 4, steering wheel vibrates
@@ -262,8 +321,11 @@ class TestPleosConnectIntegration(unittest.TestCase):
 
   def test_lane_curvature(self):
     msg = {"Info_LftLnCvtrVal": 1e-3, "Info_RtLnCvtrVal": 2e-3, "Info_LftLnQualSta": 3, "Info_RtLnQualSta": 3}
-    self.assertAlmostEqual(lane_curvature(msg), 1.5e-3)
-    self.assertAlmostEqual(lane_curvature({**msg, "Info_RtLnQualSta": 1}), 1e-3)
+    both = lane_curvature(msg)
+    left = lane_curvature({**msg, "Info_RtLnQualSta": 1})
+    assert both is not None and left is not None
+    self.assertAlmostEqual(both, 1.5e-3)
+    self.assertAlmostEqual(left, 1e-3)
     self.assertIsNone(lane_curvature({**msg, "Info_LftLnQualSta": 0, "Info_RtLnQualSta": 1}))
 
   def test_cluster_line_type_and_curvature(self):
@@ -298,8 +360,8 @@ class TestPleosConnectIntegration(unittest.TestCase):
         if lc is not None and lfa_icon:
           self.assertEqual(parser.vl["CCNC_0x161"]["LANE_LEFT"], 1)
 
-  def test_cluster_drops_camera_hands_on_warning(self):
-    # the camera's LFA never steers, so its hands-on warning is never shown
+  def test_cluster_duplicate_camera_reminder(self):
+    # Only the duplicate first-stage camera reminder matches this signature.
     cp = CarInterface.get_params(CAR.KIA_PV5, gen_empty_fingerprint(), [], False, False, False)
     can = CanBus(cp)
     packer = CANPacker("hyundai_canfd_generated")
@@ -314,6 +376,25 @@ class TestPleosConnectIntegration(unittest.TestCase):
     self.assertEqual(parser.vl["CCNC_0x161"]["ALERTS_2"], 0)
     self.assertEqual(parser.vl["CCNC_0x161"]["SOUNDS_2"], 0)
     self.assertEqual(parser.vl["CCNC_0x162"]["ZEROS_9"], 0)
+
+  def test_cluster_preserves_camera_warnings(self):
+    cp = CarInterface.get_params(CAR.KIA_PV5, gen_empty_fingerprint(), [], False, False, False)
+    can = CanBus(cp)
+    packer = CANPacker("hyundai_canfd_generated")
+    parser = CANParser("hyundai_canfd_generated", [("CCNC_0x161", 20), ("CCNC_0x162", 20)], can.ECAN)
+    msg_161 = {"LKA_ICON": 3, "LANELINE_LEFT": 0, "LANELINE_RIGHT": 0, "SOUNDS_2": 2, "SOUNDS_4": 2, "LFA_ICON": 2}
+    faults = {"FAULT_LSS": 2, "FAULT_HDA": 1, "FAULT_LFA": 1, "FAULT_DAS": 4, "FAULT_ESS": 3, "FAULT_DAW": 2}
+    for tick, (alert, extra, fault) in enumerate(((1, {}, faults), (2, {}, {}), (3, {}, {}), (5, {"DAW_ICON": 1}, {}),
+                                                 (1, {"ALERTS_3": 17, "ALERTS_5": 2}, {}), (9, {"ALERTS_5": 5}, {})), 1):
+      src = {**msg_161, "ALERTS_2": alert, **extra}
+      src2 = {"ZEROS_9": 80, **fault}
+      sends = create_pleos_connect_cluster(packer, can, False, True, structs.CarControl().hudControl, False, False, src, src2,
+                                           lane_msg(-1.7, 1.7), True, structs.CarState(), False, True, True)
+      self.assertEqual(parser.update((tick, sends)), {0x161, 0x162})
+      for field in ("ALERTS_2", "SOUNDS_2", "SOUNDS_4", *extra):
+        self.assertEqual(parser.vl["CCNC_0x161"][field], src[field])
+      for field, value in src2.items():
+        self.assertEqual(parser.vl["CCNC_0x162"][field], value)
 
   def test_cluster_chevrons_and_lane_fill_length(self):
     cp = CarInterface.get_params(CAR.KIA_PV5, gen_empty_fingerprint(), [], False, False, False)
